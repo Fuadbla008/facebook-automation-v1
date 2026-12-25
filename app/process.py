@@ -1,0 +1,462 @@
+"""
+process.py
+----------
+Facebook phone verification multi-step flow with robust targeting.
+
+TARGETING STRATEGY (order matters — cheapest+most-reliable first):
+
+  For "Continue":
+    1) role=button[name=Continue]   (ARIA button — most reliable)
+    2) text="Continue" (regex, ci)
+    3) div:has-text("Continue")
+    4) span:has-text("Continue")
+    5) iframe scan
+    6) force=True click (hidden but present in DOM)
+    7) OCR (canvas / cross-origin iframe — last resort, slow)
+
+  For "Get code via SMS":
+    Same 7-step ladder, but ALSO:
+      - explicit wait_for(state="visible", timeout=...)  ← KEY FIX
+      - page settle (networkidle + short wait) after previous click
+      - new-tab switch if opened
+      - case-insensitive fuzzy match ("Get code via SMS" vs "Get code via text")
+"""
+import io
+import re
+import time
+
+from playwright.sync_api import sync_playwright
+
+
+# ============================================================
+# STEP 0 — helpers
+# ============================================================
+def _checkpoint(pause_event, stop_events):
+    """STOP/pause check. Returns True to continue, False to stop."""
+    if any(e.is_set() for e in stop_events):
+        return False
+    while not pause_event.is_set():
+        if any(e.is_set() for e in stop_events):
+            return False
+        time.sleep(0.2)
+    return True
+
+# ============================================================
+# STRATEGY A — one attempt, returns (ok, strategy_name)
+# ============================================================
+def _try_click_strategy(page, locator_factory, desc, timeout_ms,
+                        log, worker_id, number, label,
+                        force_click: bool = False):
+    """Returns True on success. Logs each attempt with #number."""
+    try:
+        loc = locator_factory()
+    except Exception as e:
+        log(f"[W{worker_id}] {number} | {label} | ✗ {desc} | "
+            f"build error: {str(e)[:50]}")
+        return False
+
+    try:
+        loc.first.wait_for(state="visible", timeout=timeout_ms)
+    except Exception as e:
+        log(f"[W{worker_id}] {number} | {label} | ✗ {desc} | "
+            f"not visible ({str(e)[:50]})")
+        return False
+
+    try:
+        loc.first.click(timeout=5000, force=force_click)
+        log(f"[W{worker_id}] {number} | {label} | ✔ {desc} | click ok"
+            + (" [force]" if force_click else ""))
+        return True
+    except Exception as e:
+        log(f"[W{worker_id}] {number} | {label} | ✗ {desc} | "
+            f"click error: {str(e)[:50]}")
+        return False
+
+
+# ============================================================
+# STRATEGY B — iframe scan (numbered #5)
+# ============================================================
+def _try_click_iframe(page, text, timeout_ms, log, worker_id, number, label):
+    pat = re.compile(re.escape(text), re.IGNORECASE)
+    frames = list(page.frames)
+    if not frames:
+        return False
+    for idx, frame in enumerate(frames):
+        try:
+            loc = frame.get_by_text(pat)
+            if loc.count() > 0:
+                loc.first.wait_for(state="visible", timeout=2000)
+                loc.first.click(timeout=5000)
+                log(f"[W{worker_id}] {number} | {label} | ✔ "
+                    f"#5 iframe#{idx} | click ok")
+                return True
+        except Exception:
+            continue
+    log(f"[W{worker_id}] {number} | {label} | ✗ "
+        f"#5 iframe scan | no match in {len(frames)} frame(s)")
+    return False
+
+
+# ============================================================
+# STRATEGY C — OCR (numbered #7, last resort)
+# ============================================================
+def _try_click_ocr(page, text, log, worker_id, number, label):
+    try:
+        import pytesseract
+        from PIL import Image
+    except ImportError:
+        log(f"[W{worker_id}] {number} | {label} | ✗ #7 OCR | "
+            f"libs not installed (pip install pytesseract pillow)")
+        return False
+
+    pytesseract.pytesseract.tesseract_cmd = (
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+
+    try:
+        png = page.screenshot()
+        img = Image.open(io.BytesIO(png))
+        data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+
+        pat = re.compile(re.escape(text), re.IGNORECASE)
+        for i, txt in enumerate(data["text"]):
+            if pat.search(txt):
+                x = data["left"][i] + data["width"][i] // 2
+                y = data["top"][i] + data["height"][i] // 2
+                page.mouse.click(x, y)
+                log(f"[W{worker_id}] {number} | {label} | ✔ #7 OCR | "
+                    f"clicked @({x},{y}) text='{txt}'")
+                return True
+        log(f"[W{worker_id}] {number} | {label} | ✗ #7 OCR | text not found")
+    except Exception as e:
+        log(f"[W{worker_id}] {number} | {label} | ✗ #7 OCR | "
+            f"error: {str(e)[:50]}")
+    return False
+
+
+# ============================================================
+# MASTER click-by-text — numbered strategy ladder
+# ============================================================
+def _click_text(page, text, timeout_ms, log, worker_id, number,
+                label, prefer_last: bool = True, text_first: bool = False):
+    """
+    Numbered strategy ladder.
+      text_first=False (default, for Continue): role → text → div → span
+      text_first=True  (for SMS option):        text → div → span → role
+    """
+    if not text:
+        return False
+
+    log(f"[W{worker_id}] {number} | {label} | === START targeting '{text}' ===")
+
+    exact_pat = re.compile(f"^{re.escape(text)}$", re.IGNORECASE)
+    any_pat = re.compile(re.escape(text), re.IGNORECASE)
+
+    if text_first:
+        dom_strategies = [
+            ("#2 text exact(ci)", lambda: page.get_by_text(exact_pat)),
+            ("#3 div:has-text",   lambda: page.locator(f'div:has-text("{text}")')),
+            ("#4 span:has-text",  lambda: page.locator(f'span:has-text("{text}")')),
+            ("#1 role=button",    lambda: page.get_by_role("button", name=exact_pat)),
+        ]
+    else:
+        dom_strategies = [
+            ("#1 role=button",    lambda: page.get_by_role("button", name=exact_pat)),
+            ("#2 text exact(ci)", lambda: page.get_by_text(exact_pat)),
+            ("#3 div:has-text",   lambda: page.locator(f'div:has-text("{text}")')),
+            ("#4 span:has-text",  lambda: page.locator(f'span:has-text("{text}")')),
+        ]
+
+    for desc, factory in dom_strategies:
+        if _try_click_strategy(page, factory, desc, timeout_ms,
+                               log, worker_id, number, label):
+            log(f"[W{worker_id}] {number} | {label} | ⭐⭐⭐ WINNER: {desc}")
+            return True
+
+    if _try_click_iframe(page, text, timeout_ms, log, worker_id, number, label):
+        log(f"[W{worker_id}] {number} | {label} | ⭐⭐⭐ WINNER: #5 iframe")
+        return True
+
+    try:
+        loc = page.get_by_text(any_pat)
+        n = loc.count()
+        if n > 0:
+            loc.last.click(force=True, timeout=5000)
+            log(f"[W{worker_id}] {number} | {label} | "
+                f"⭐⭐⭐ WINNER: #6 force=True (of {n} matches)")
+            return True
+        else:
+            log(f"[W{worker_id}] {number} | {label} | ✗ #6 force=True | no DOM match")
+    except Exception as e:
+        log(f"[W{worker_id}] {number} | {label} | ✗ #6 force=True | "
+            f"error: {str(e)[:50]}")
+
+    if _try_click_ocr(page, text, log, worker_id, number, label):
+        log(f"[W{worker_id}] {number} | {label} | ⭐⭐⭐ WINNER: #7 OCR")
+        return True
+
+    log(f"[W{worker_id}] {number} | {label} | ❌ ALL 7 STRATEGIES FAILED — '{text}'")
+    return False
+
+
+# ============================================================
+# Page settle — wait for SPA to finish loading
+# (solves: "page ta load hoy nai kintu state change hoye option ase")
+# ============================================================
+def _settle_page(page, context, timeout_ms, log, worker_id, number):
+    """
+    After a click that triggers navigation/re-render:
+      1. pump events briefly
+      2. switch to newest tab if opened
+      3. wait for networkidle (bounded — FB never fully idle)
+    Returns the (possibly switched) page.
+    """
+    # short pump — new tab registers
+    try:
+        page.wait_for_timeout(500)
+    except Exception:
+        pass
+
+    # new tab check
+    try:
+        if len(context.pages) > 1:
+            page = context.pages[-1]
+            log(f"[W{worker_id}] {number} → switched to new tab")
+    except Exception:
+        pass
+
+    # networkidle — bounded (SPA background requests continue)
+    try:
+        page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 8000))
+    except Exception:
+        # timeout is expected on FB; carry on
+        pass
+
+    return page
+
+
+# ============================================================
+# Manual close — event-pumping poll
+# ============================================================
+def _wait_manual_close(page, context, browser, stop_events,
+                       log, worker_id, number):
+    closed = {"flag": False}
+
+    def _on_close(*_a, **_kw):
+        closed["flag"] = True
+
+    try: page.on("close", _on_close)
+    except Exception: pass
+    try: context.on("close", _on_close)
+    except Exception: pass
+    if browser is not None:
+        try: browser.on("disconnected", _on_close)
+        except Exception: pass
+
+    log(f"[W{worker_id}] {number} → waiting for manual close...")
+
+    while not closed["flag"]:
+        if any(e.is_set() for e in stop_events):
+            log(f"[W{worker_id}] {number} → STOP during manual wait")
+            return False
+        # ⭐ pump events — time.sleep() blocks Playwright event loop
+        try:
+            page.wait_for_timeout(300)
+        except Exception:
+            closed["flag"] = True
+            break
+        try:
+            if page.is_closed():
+                closed["flag"] = True
+                break
+        except Exception:
+            closed["flag"] = True
+            break
+        if browser is not None:
+            try:
+                if not browser.is_connected():
+                    closed["flag"] = True
+                    break
+            except Exception:
+                closed["flag"] = True
+                break
+        try:
+            if len(context.pages) == 0:
+                closed["flag"] = True
+                break
+        except Exception:
+            closed["flag"] = True
+            break
+
+    log(f"[W{worker_id}] {number} → manual close detected ✔")
+    return True
+
+
+# ============================================================
+# MAIN PROCESS
+# ============================================================
+def process_number(config, number, log, worker_id, pause_event, stop_events):
+    """
+    Full flow:
+      launch → goto → fill → continue#1
+      → settle → sms-option → settle → continue#2
+      → close (auto/manual)
+    """
+    browser = None
+    context = None
+
+    try:
+        with sync_playwright() as p:
+            # ---- launch options ----
+            launch_kwargs = {"headless": config.get("headless", False)}
+            chromium_dir = config.get("chromium_directory", "").strip()
+            if chromium_dir:
+                launch_kwargs["executable_path"] = chromium_dir
+
+            # ---- session mode ----
+            if config.get("session_mode", "fresh") == "continue":
+                context = p.chromium.launch_persistent_context(
+                    user_data_dir=config.get("user_data_dir", "./user_data"),
+                    **launch_kwargs)
+            else:
+                browser = p.chromium.launch(**launch_kwargs)
+                context = browser.new_context()
+
+            if not _checkpoint(pause_event, stop_events):
+                return False, "stopped"
+
+            page = context.new_page()
+
+            timeout = config.get("timeout_ms", 30000)
+            delays = config.get("delays", {})
+            after_goto = delays.get("after_goto", 0)
+            after_fill = delays.get("after_fill", 0)
+            after_click = delays.get("after_click", 0)
+
+            # ---- navigate ----
+            page.goto(config.get("target_url", ""), timeout=timeout)
+            log(f"[W{worker_id}] {number} → navigated")
+            if after_goto:
+                time.sleep(after_goto / 1000)
+            if not _checkpoint(pause_event, stop_events):
+                return False, "stopped"
+
+            # ---- find input ----
+            sel = config.get("selectors", {})
+            id_sel = sel.get("target_id", "").strip()
+            inp_sel = sel.get("target_input", "").strip()
+
+            target = None
+            if id_sel:
+                loc = page.locator(id_sel)
+                if loc.count() > 0:
+                    target = loc.first
+                    log(f"[W{worker_id}] target by ID: {id_sel}")
+            if target is None and inp_sel:
+                loc = page.locator(inp_sel)
+                if loc.count() > 0:
+                    target = loc.first
+                    log(f"[W{worker_id}] target by fallback: {inp_sel}")
+            if target is None:
+                return False, "input not found"
+
+            # ---- fill ----
+            target.fill(number, timeout=timeout)
+            log(f"[W{worker_id}] {number} → filled")
+            if after_fill:
+                time.sleep(after_fill / 1000)
+            if not _checkpoint(pause_event, stop_events):
+                return False, "stopped"
+
+            # ================================================
+            # STEP 1 — Continue #1 (phone submit)
+            # ================================================
+            continue_text = sel.get("submit_button_text", "").strip() or "Continue"
+            if not _click_text(page, continue_text, timeout,
+                               log, worker_id, number,
+                               label="continue#1"):
+                return False, "continue#1 not found"
+
+            # ---- settle: SPA navigation + new-tab switch ----
+            page = _settle_page(page, context, timeout,
+                                log, worker_id, number)
+            if after_click:
+                time.sleep(after_click / 1000)
+            if not _checkpoint(pause_event, stop_events):
+                return False, "stopped"
+
+            # ================================================
+            # STEP 2 — "Get code via SMS"
+            # (this is where earlier code failed — now uses
+            #  explicit wait + regex + iframe + force + OCR)
+            # ================================================
+            sms_text = sel.get("sms_option_text", "").strip() or "Get code via SMS"
+            if not _click_text(page, sms_text, timeout,
+                               log, worker_id, number,
+                               label="sms-option", text_first=True):
+                return False, f"'{sms_text}' not found"
+
+            # ---- settle again ----
+            page = _settle_page(page, context, timeout,
+                                log, worker_id, number)
+            if after_click:
+                time.sleep(after_click / 1000)
+            if not _checkpoint(pause_event, stop_events):
+                return False, "stopped"
+
+            # ================================================
+            # STEP 3 — Continue #2 (final submit)
+            # ================================================
+            if not _click_text(page, continue_text, timeout,
+                               log, worker_id, number,
+                               label="continue#2"):
+                return False, "continue#2 not found"
+
+            if after_click:
+                time.sleep(after_click / 1000)
+
+            # ================================================
+            # STEP 4 — Wait before close (default 30s)
+            # ⭐ এখানে browser খোলা থাকবে, user দেখতে পারবে
+            #    কী হচ্ছে — SMS code আসার সুযোগও থাকবে।
+            # ================================================
+            wait_after = delays.get("wait_after_submit", 30000)
+            if wait_after and wait_after > 0:
+                log(f"[W{worker_id}] {number} → waiting "
+                    f"{wait_after/1000:.0f}s before close...")
+
+                # ⭐ page.wait_for_timeout() use korchi (time.sleep na)
+                #    — Playwright events pump hobe; page bondho hole
+                #    wait break hobe.
+                try:
+                    page.wait_for_timeout(wait_after)
+                    log(f"[W{worker_id}] {number} → wait done")
+                except Exception as e:
+                    # page/user close korle ekhane exception ashe
+                    log(f"[W{worker_id}] {number} → wait interrupted "
+                        f"(page closed): {str(e)[:50]}")
+                    # manual close hoye geche — treat as success
+                    return True, None
+
+            # ================================================
+            # STEP 5 — close mode
+            # ================================================
+            if config.get("close_mode", "auto") == "manual":
+                if not _wait_manual_close(
+                    page, context, browser,
+                    stop_events, log, worker_id, number):
+                    return False, "stopped"
+            else:
+                log(f"[W{worker_id}] {number} → auto close")
+                
+            return True, None
+
+    except Exception as e:
+        return False, str(e)
+
+    finally:
+        try:
+            if context: context.close()
+        except Exception: pass
+        try:
+            if browser: browser.close()
+        except Exception: pass

@@ -1,0 +1,22 @@
+{
+  "target_url": "https://www.facebook.com/login/identify/?ctx=recover",
+  "chromium_directory": "",
+  "user_data_dir": "./user_data",
+  "session_mode": "fresh",
+  "close_mode": "auto",
+  "max_concurrent": 3,
+  "headless": false,
+  "timeout_ms": 30000,
+  "selectors": {
+    "target_id": "#_r_2_",
+    "target_input": "input[aria-invalid=\"false\"]",
+    "submit_button": "div[role=\"button\"]",
+    "submit_button_text": "Continue",
+    "sms_option_text": "Get code via SMS"
+  },
+  "delays": {
+    "after_goto": 2000,
+    "after_fill": 500,
+    "after_click": 1500
+  }
+}
