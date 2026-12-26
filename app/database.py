@@ -41,6 +41,21 @@ class Database:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS otp_numbers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    api_id TEXT UNIQUE,
+                    msisdn TEXT,
+                    country TEXT,
+                    operator TEXT,
+                    range_tag TEXT,
+                    status TEXT DEFAULT 'allocated',
+                    otp_code TEXT,
+                    error TEXT,
+                    allocated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
     # ---------- add ----------
     def add_numbers(self, numbers: list[str]) -> tuple[int, int]:
@@ -160,3 +175,64 @@ class Database:
 
     def export_to_file(self, path: str):
         return self.export_by_status("all", path)
+    
+    # ============ OTP ACCOUNT (new table) ============
+    def otp_add(self, api_id: str, msisdn: str, country: str,
+                operator: str, range_tag: str) -> bool:
+        """Insert a new allocated OTP number. Returns False if duplicate."""
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO otp_numbers "
+                    "(api_id, msisdn, country, operator, range_tag) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (api_id, msisdn, country, operator, range_tag))
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def otp_update_status(self, api_id: str, status: str,
+                          otp_code: str | None = None,
+                          error: str | None = None):
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE otp_numbers SET status=?, otp_code=?, error=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE api_id=?",
+                (status, otp_code, error, api_id))
+
+    def otp_get_active_count(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT COUNT(*) FROM otp_numbers "
+                "WHERE status IN ('allocated', 'processing')")
+            return cur.fetchone()[0]
+
+    def otp_get_all(self):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT id, api_id, msisdn, country, operator, range_tag, "
+                "status, otp_code, error, allocated_at, updated_at "
+                "FROM otp_numbers ORDER BY id DESC")
+            return cur.fetchall()
+
+    def otp_get_counts(self) -> dict:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT status, COUNT(*) FROM otp_numbers GROUP BY status")
+            return dict(cur.fetchall())
+
+    def otp_remove(self, api_id: str):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM otp_numbers WHERE api_id=?", (api_id,))
+
+    def otp_clear_all(self):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM otp_numbers")
+
+    def otp_export(self, path: str):
+        rows = self.otp_get_all()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("id,api_id,msisdn,country,operator,range,status,otp,error,allocated,updated\n")
+            for row in rows:
+                f.write(",".join(
+                    str(x) if x is not None else "" for x in row) + "\n")

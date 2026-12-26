@@ -30,6 +30,16 @@ DEFAULT_CONFIG = {
         "after_click": 1500,
         "wait_after_submit": 30000,
     },
+    "scarface_api": {
+        "api_key": "",
+        "base_url": "https://nexaotpservice.com/api/v1",
+        "range_mode": "auto",
+        "manual_range": "",
+        "target_service": "Facebook",
+        "console_refresh_sec": 15,
+        "otp_poll_sec": 4,
+        "otp_timeout_sec": 300,
+    },
 }
 
 

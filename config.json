@@ -3,7 +3,7 @@
   "chromium_directory": "",
   "user_data_dir": "./user_data",
   "session_mode": "fresh",
-  "close_mode": "auto",
+  "close_mode": "manual",
   "max_concurrent": 3,
   "headless": false,
   "timeout_ms": 30000,
@@ -18,5 +18,15 @@
     "after_goto": 2000,
     "after_fill": 500,
     "after_click": 1500
+  },
+  "scarface_api": {
+    "api_key": "sk_pLVKHIk",
+    "base_url": "https://nexaotpservice.com/api/v1",
+    "range_mode": "manual",
+    "manual_range": "212637XXX",
+    "target_service": "Facebook",
+    "console_refresh_sec": 15,
+    "otp_poll_sec": 4,
+    "otp_timeout_sec": 20
   }
 }

@@ -27,6 +27,64 @@ import time
 
 from playwright.sync_api import sync_playwright
 
+# ============================================================
+# NO-ACCOUNT-FOUND CHECK
+# ============================================================
+
+def _check_no_account_error(page, timeout_ms: int = 2500):
+    """
+    After Continue#1 click, check whether Facebook showed the
+    'No account found' error span.
+
+    Wait up to `timeout_ms` for React to render the error message.
+    Looks inside <span> tags first (as user described), then falls
+    back to any element with the text.
+
+    Returns (found: bool, message: str|None).
+    """
+    pattern = re.compile(r"No account found", re.IGNORECASE)
+    deadline = time.time() + (timeout_ms / 1000.0)
+
+    while time.time() < deadline:
+        # ---- primary: spans ----
+        try:
+            spans = page.locator("span").filter(has_text=pattern)
+            n = spans.count()
+            for i in range(n):
+                try:
+                    el = spans.nth(i)
+                    if el.is_visible():
+                        txt = el.inner_text().strip()
+                        if "no account found" in txt.lower():
+                            return True, txt
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # ---- fallback: any element ----
+        try:
+            alt = page.get_by_text(pattern)
+            m = min(alt.count(), 5)
+            for i in range(m):
+                try:
+                    el = alt.nth(i)
+                    if el.is_visible():
+                        txt = el.inner_text().strip()
+                        if "no account found" in txt.lower():
+                            return True, txt
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # pump events + short wait
+        try:
+            page.wait_for_timeout(200)
+        except Exception:
+            break
+
+    return False, None
 
 # ============================================================
 # STEP 0 — helpers
@@ -383,6 +441,13 @@ def process_number(config, number, log, worker_id, pause_event, stop_events):
                 time.sleep(after_click / 1000)
             if not _checkpoint(pause_event, stop_events):
                 return False, "stopped"
+            
+            # ⭐ NEW: "No account found" check
+            has_err, err_txt = _check_no_account_error(page, timeout_ms=2500)
+            if has_err:
+                log(f"[W{worker_id}] {number} → "
+                    f"⚠ No account found — closing tab")
+                return False, "No account found"
 
             # ================================================
             # STEP 2 — "Get code via SMS"
