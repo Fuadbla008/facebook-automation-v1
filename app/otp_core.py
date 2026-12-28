@@ -19,7 +19,8 @@ from .process import (_click_text, _settle_page, _check_no_account_error,
                       _has_text_visible, _has_exact_text_visible,
                       _detect_flow_flags, _select_meta_account,
                       _handle_cookie_consent, _click_button_robust,
-                      _click_sms_option, _has_otp_page)
+                      _click_sms_option, _has_otp_page,
+                      _get_device_kwargs, _find_input_robust)
 
 
 class OTPBot:
@@ -253,9 +254,18 @@ class OTPBot:
                 if cd:
                     lk["executable_path"] = cd
 
+                # ---- device emulation ----
+                device_kwargs = _get_device_kwargs(p, cfg)
+
                 browser = p.chromium.launch(**lk)
-                context = browser.new_context()
+                context = browser.new_context(**device_kwargs)
                 page = context.new_page()
+
+                if cfg.get("browser_mode") == "mobile":
+                    self.log(f"[OTP-W{wid}] {msisdn} → mobile mode "
+                             f"({cfg.get('mobile_device','Pixel 5')})")
+                else:
+                    self.log(f"[OTP-W{wid}] {msisdn} → desktop mode")
 
                 if stop_ev.is_set():
                     return
@@ -277,17 +287,15 @@ class OTPBot:
                 if stop_ev.is_set():
                     return
 
+                # ---- find input (robust — desktop + mobile) ----
                 sel = cfg.get("selectors", {})
-                target = None
-                for k in ("target_id", "target_input"):
-                    if sel.get(k):
-                        loc = page.locator(sel[k])
-                        if loc.count() > 0:
-                            target = loc.first
-                            break
+                target = _find_input_robust(page, sel, timeout,
+                                            self.log, wid, msisdn)
                 if target is None:
                     self.db.otp_update_status(api_id, "error",
                                               error="input not found")
+                    self.log(f"[OTP-W{wid}] {msisdn} → "
+                             f"✘ input not found")
                     return
 
                 target.fill(msisdn.lstrip("+"), timeout=timeout)
@@ -365,17 +373,55 @@ class OTPBot:
                     # ---- 1. TERMINAL: OTP page ----
                     if flags["has_otp_page"]:
                         reached_otp = True
-                        self.log(f"[OTP-W{wid}] {msisdn} → "
-                                 f"✓ OTP page reached")
+                        if _has_text_visible(page, "Confirm your account",
+                                             timeout_ms=200):
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"✓ 'Confirm your account' page reached")
+                        else:
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"✓ OTP page reached")
                         break
 
                     # ---- 2. FATAL: No account ----
                     if flags["has_no_account_error"]:
+                        # Determine which variant for precise logging
+                        if _has_text_visible(
+                                page, "We couldn't find your account",
+                                timeout_ms=100):
+                            err_msg = "We couldn't find your account"
+                        else:
+                            err_msg = "No account found"
                         self.db.otp_update_status(
-                            api_id, "error", error="No account found")
-                        self.log(f"[OTP-W{wid}] {msisdn} → "
-                                 f"⚠ No account found")
+                            api_id, "error", error=err_msg)
+                        self.log(f"[OTP-W{wid}] {msisdn} → ⚠ {err_msg}")
                         return
+                    
+                    # ---- 2.5 Try another way (mobile intermediate) ----
+                    # Appears in mobile after Continue#1. Clicking it
+                    # reveals the SMS option page.
+                    # Only click if SMS option is NOT yet visible (avoid
+                    # re-clicking when already on SMS page).
+                    if flags["has_try_another_way"] and not flags["has_sms_option"]:
+                        if can_act("try_another"):
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"'Try another way' button, clicking")
+                            ok = _click_text(
+                                page, "Try another way", timeout,
+                                self.log, wid, msisdn,
+                                "try-another-way", text_first=False)
+                            if ok:
+                                mark_act("try_another")
+                                page = _settle_page(
+                                    page, context, timeout,
+                                    self.log, wid, msisdn)
+                                if delays.get("after_click"):
+                                    time.sleep(delays["after_click"] / 1000)
+                                continue
+                            else:
+                                self.log(f"[OTP-W{wid}] {msisdn} → "
+                                         f"'Try another way' click failed")
+                        page.wait_for_timeout(400)
+                        continue
 
                     # ---- 3. Meta accounts ----
                     if flags["has_meta_accounts"]:
@@ -403,6 +449,7 @@ class OTPBot:
                                 continue2_clicked = False
                                 last_act.pop("sms", None)
                                 last_act.pop("continue", None)
+                                last_act.pop("try_another", None)
                         else:
                             page.wait_for_timeout(400)
                         continue
@@ -451,6 +498,24 @@ class OTPBot:
 
                     # ---- 5. Continue only (SMS text gone, post-SMS) ----
                     if flags["has_continue"] and can_act("continue"):
+                        # ⭐ Guard: if we already clicked continue#2 but
+                        # SMS was never clicked → SMS selection likely failed
+                        if continue2_clicked and not sms_clicked:
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"continue failed before, retrying SMS")
+                            if _click_sms_option(page, self.log, wid, msisdn,
+                                                 timeout_ms=3000):
+                                sms_clicked = True
+                                continue2_clicked = False
+                                mark_act("sms")
+                                page = _settle_page(
+                                    page, context, timeout,
+                                    self.log, wid, msisdn)
+                                if delays.get("after_click"):
+                                    time.sleep(delays["after_click"] / 1000)
+                                continue
+                            # SMS also not clickable — fall through anyway
+
                         self.log(f"[OTP-W{wid}] {msisdn} → "
                                  f"Continue visible (post-SMS)")
                         ok = _click_button_robust(

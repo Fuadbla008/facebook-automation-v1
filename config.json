@@ -4,8 +4,6 @@
   "user_data_dir": "./user_data",
   "session_mode": "fresh",
   "close_mode": "manual",
-  "browser_mode": "desktop",
-  "mobile_device": "Pixel 5",
   "max_concurrent": 3,
   "headless": false,
   "timeout_ms": 30000,
@@ -19,16 +17,19 @@
   "delays": {
     "after_goto": 2000,
     "after_fill": 500,
-    "after_click": 1500
+    "after_click": 1500,
+    "wait_after_submit": 30000
   },
   "scarface_api": {
     "api_key": "sk_pLVKHIk",
     "base_url": "https://nexaotpservice.com/api/v1",
     "range_mode": "manual",
-    "manual_range": "393110XXX-SFC-ITA-6",
+    "manual_range": "937833XXX",
     "target_service": "Facebook",
     "console_refresh_sec": 15,
     "otp_poll_sec": 4,
     "otp_timeout_sec": 20
-  }
+  },
+  "browser_mode": "mobile",
+  "mobile_device": "Pixel 5"
 }

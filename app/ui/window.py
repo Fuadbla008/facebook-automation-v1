@@ -524,6 +524,22 @@ class AutomationApp(ctk.CTk):
             border_color=theme.BORDER,
         )
         self.chk_headless.grid(row=1, column=2, padx=6, pady=6, sticky="w")
+        
+                # ============ BROWSER MODE ============
+        self._section(scroll, "📱  BROWSER MODE")
+        g_mode = self._grid(scroll, 3)
+
+        self.opt_browser_mode = self._dropdown(
+            g_mode, "Mode", ["desktop", "mobile"], 0, 0)
+        self.opt_mobile_device = self._dropdown(
+            g_mode, "Mobile Device (when mode=mobile)",
+            ["Pixel 5", "Pixel 7", "Galaxy S9+", "iPhone 12", "iPhone 13"],
+            0, 1)
+        self.opt_browser_engine = self._dropdown(
+            g_mode, "Browser Engine (future)",
+            ["chromium"], 0, 2)
+        # ↑ Engine dropdown — future e "helium" add korle ekhane basbe.
+        #   Ekhon shudhu "chromium" ache — placeholder hisebe.
 
         # ---- SELECTOR SECTION REMOVED ----
         # selectors config.json theke pora hoy (process.py), UI te lagbe na
@@ -608,6 +624,9 @@ class AutomationApp(ctk.CTk):
 
         self.opt_session.set(c.get("session_mode", "fresh"))
         self.opt_close_mode.set(c.get("close_mode", "auto"))   # NEW
+        self.opt_browser_mode.set(c.get("browser_mode", "desktop"))
+        self.opt_mobile_device.set(c.get("mobile_device", "Pixel 5"))
+        self.opt_browser_engine.set("chromium")   # future-proof, currently only one option
 
         if c.get("headless", False):
             self.chk_headless.select()
@@ -627,11 +646,13 @@ class AutomationApp(ctk.CTk):
             "chromium_directory": self.ent_chromium.get().strip(),
             "user_data_dir": self.ent_user_dir.get().strip() or "./user_data",
             "session_mode": self.opt_session.get(),
-            "close_mode": self.opt_close_mode.get(),           # NEW
+            "close_mode": self.opt_close_mode.get(),
+            "browser_mode": self.opt_browser_mode.get(),          # ← NEW
+            "mobile_device": self.opt_mobile_device.get(),        # ← NEW
             "max_concurrent": ti(self.ent_max_concurrent.get(), 3),
             "headless": bool(self.chk_headless.get()),
             "timeout_ms": ti(self.ent_timeout.get(), 30000),
-            "selectors": existing_selectors,                    # preserved
+            "selectors": existing_selectors,
             "delays": {
                 "after_goto": ti(self.ent_after_goto.get(), 2000),
                 "after_fill": ti(self.ent_after_fill.get(), 500),

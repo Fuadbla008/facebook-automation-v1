@@ -42,7 +42,9 @@ def _check_no_account_error(page, timeout_ms: int = 2500):
 
     Returns (found: bool, message: str|None).
     """
-    pattern = re.compile(r"No account found", re.IGNORECASE)
+    pattern = re.compile(
+        r"(No account found|We couldn't find your account)",
+        re.IGNORECASE)
     deadline = time.time() + (timeout_ms / 1000.0)
 
     while time.time() < deadline:
@@ -87,14 +89,127 @@ def _check_no_account_error(page, timeout_ms: int = 2500):
     return False, None
 
 # ============================================================
+# ROBUST INPUT FINDER (desktop + mobile)
+# ============================================================
+def _find_input_robust(page, sel, timeout_ms, log, worker_id, number):
+    """
+    Find the phone number input using multiple strategies.
+    Handles both desktop (`#_r_2_`) and mobile Facebook layouts
+    (`input[type=tel]`, `aria-label` etc.).
+
+    Returns the locator (visible + editable) or None.
+    Retries until timeout_ms because mobile page can load slower.
+    """
+    strategies = []
+
+    # 1. Configured selectors (desktop — still try first)
+    if sel.get("target_id"):
+        strategies.append(("config.target_id", sel["target_id"]))
+    if sel.get("target_input"):
+        strategies.append(("config.target_input", sel["target_input"]))
+
+    # 2. Mobile-friendly fallbacks (order matters — most specific first)
+    strategies.extend([
+        ("type=tel",          'input[type="tel"]'),
+        ("name=phone_number", 'input[name="phone_number"]'),
+        ("name=email",        'input[name="email"]'),
+        ("aria-label phone",  'input[aria-label*="phone" i]'),
+        ("aria-label number", 'input[aria-label*="number" i]'),
+        ("aria-label mobile", 'input[aria-label*="mobile" i]'),
+        ("placeholder phone", 'input[placeholder*="phone" i]'),
+        ("placeholder number",'input[placeholder*="number" i]'),
+        ("placeholder mobile",'input[placeholder*="mobile" i]'),
+        ("aria-invalid any",  'input[aria-invalid]'),
+        ("type=text",         'input[type="text"]'),
+        ("type=email",        'input[type="email"]'),
+    ])
+
+    # dedupe (keep first occurrence)
+    seen, unique = set(), []
+    for label, s in strategies:
+        if s not in seen:
+            seen.add(s)
+            unique.append((label, s))
+    strategies = unique
+
+    deadline = time.time() + (timeout_ms / 1000.0)
+    attempt = 0
+
+    while time.time() < deadline:
+        attempt += 1
+        for label, selector in strategies:
+            try:
+                loc = page.locator(selector)
+                n = loc.count()
+                if n == 0:
+                    continue
+                for i in range(min(n, 5)):
+                    try:
+                        el = loc.nth(i)
+                        # must be visible
+                        if not el.is_visible():
+                            continue
+                        # must be enabled (skip disabled inputs)
+                        try:
+                            if not el.is_enabled():
+                                continue
+                        except Exception:
+                            pass
+                        # must not be readonly
+                        try:
+                            if el.get_attribute("readonly") is not None:
+                                continue
+                        except Exception:
+                            pass
+
+                        log(f"[W{worker_id}] {number} → "
+                            f"input found: {label} ({selector}) "
+                            f"#{i}/{n} · attempt {attempt}")
+                        return el
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+
+        # wait before next round (mobile pages can be slow)
+        try:
+            page.wait_for_timeout(500)
+        except Exception:
+            break
+
+    log(f"[W{worker_id}] {number} → "
+        f"✘ no input found after {attempt} attempts "
+        f"({len(strategies)} strategies tried)")
+    return None
+
+# ============================================================
+# DEVICE EMULATION helper
+# ============================================================
+def _get_device_kwargs(playwright_obj, config: dict) -> dict:
+    """
+    Returns kwargs dict for context creation based on browser_mode.
+    Empty dict = desktop (default).
+    """
+    if config.get("browser_mode") != "mobile":
+        return {}
+    dev_name = config.get("mobile_device", "Pixel 5")
+    try:
+        devices = playwright_obj.devices
+        if dev_name in devices:
+            return dict(devices[dev_name])
+    except Exception:
+        pass
+    return {}
+
+# ============================================================
 # SMS OPTION CLICK (multi-variant, visible-first)
 # ============================================================
 def _click_sms_option(page, log, worker_id, number, timeout_ms=4000):
     """
-    Click the SMS option (radio/card). Tries multiple text variants.
-    Returns True if clicked.
+    Click SMS option. Tries long-form variants first (substring match),
+    then exact-match 'SMS' (avoids matching 'SMS sent' etc).
     """
-    variants = [
+    long_variants = [
         "Get code via SMS",
         "Get a code via number",
         "Send code via SMS",
@@ -104,34 +219,59 @@ def _click_sms_option(page, log, worker_id, number, timeout_ms=4000):
     deadline = time.time() + (timeout_ms / 1000.0)
 
     while time.time() < deadline:
-        for text in variants:
+        # ---- long-form variants (substring) ----
+        for text in long_variants:
             pat = re.compile(re.escape(text), re.IGNORECASE)
             try:
                 loc = page.get_by_text(pat)
                 n = loc.count()
                 for i in range(min(n, 5)):
                     el = loc.nth(i)
+                    if not el.is_visible():
+                        continue
                     try:
-                        if not el.is_visible():
-                            continue
+                        el.click(timeout=2000)
+                        log(f"[W{worker_id}] {number} → "
+                            f"SMS clicked via text='{text}'")
+                        return True
+                    except Exception:
                         try:
-                            el.click(timeout=2000)
+                            el.scroll_into_view_if_needed(timeout=1000)
+                            el.click(force=True, timeout=2000)
                             log(f"[W{worker_id}] {number} → "
-                                f"SMS clicked via text='{text}'")
+                                f"SMS clicked (force) text='{text}'")
                             return True
                         except Exception:
-                            try:
-                                el.scroll_into_view_if_needed(timeout=1000)
-                                el.click(force=True, timeout=2000)
-                                log(f"[W{worker_id}] {number} → "
-                                    f"SMS clicked (force) text='{text}'")
-                                return True
-                            except Exception:
-                                continue
-                    except Exception:
-                        continue
+                            continue
             except Exception:
                 continue
+
+        # ---- exact "SMS" (mobile short form) ----
+        try:
+            pat_exact = re.compile(r"^SMS$", re.IGNORECASE)
+            loc = page.get_by_text(pat_exact)
+            n = loc.count()
+            for i in range(min(n, 5)):
+                el = loc.nth(i)
+                if not el.is_visible():
+                    continue
+                try:
+                    el.click(timeout=2000)
+                    log(f"[W{worker_id}] {number} → "
+                        f"SMS clicked (exact 'SMS')")
+                    return True
+                except Exception:
+                    try:
+                        el.scroll_into_view_if_needed(timeout=1000)
+                        el.click(force=True, timeout=2000)
+                        log(f"[W{worker_id}] {number} → "
+                            f"SMS clicked (exact 'SMS', force)")
+                        return True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
         try:
             page.wait_for_timeout(300)
         except Exception:
@@ -396,9 +536,15 @@ _OTP_INDICATORS = [
 
 
 def _has_otp_page(page, timeout_ms: int = 400) -> bool:
+    # Specific OTP entry indicators (substring)
     for ind in _OTP_INDICATORS:
         if _has_text_visible(page, ind, timeout_ms=min(timeout_ms, 200)):
             return True
+    # "Confirm your account" must be EXACT — avoids matching
+    # "Choose a way to confirm your account" (SMS selection page)
+    if _has_exact_text_visible(page, "Confirm your account",
+                               timeout_ms=min(timeout_ms, 200)):
+        return True
     return False
 
 
@@ -407,19 +553,25 @@ def _has_otp_page(page, timeout_ms: int = 400) -> bool:
 # ============================================================
 def _detect_flow_flags(page, timeout_ms: int = 400) -> dict:
     """
-    Returns dict of independent visibility flags — no priority ordering.
-    Allows caller to combine flags (e.g., both SMS + Continue visible).
+    Independent visibility flags — no priority ordering.
     """
     return {
-        "has_no_account_error": _has_text_visible(
-            page, "No account found", timeout_ms=timeout_ms),
+        "has_no_account_error": (
+            _has_text_visible(page, "No account found", timeout_ms=timeout_ms)
+            or _has_text_visible(page, "We couldn't find your account",
+                                 timeout_ms=timeout_ms)
+        ),
         "has_meta_accounts": _has_text_visible(
             page, "These Meta Accounts match", timeout_ms=timeout_ms),
+        "has_try_another_way": _has_text_visible(
+            page, "Try another way", timeout_ms=timeout_ms),
         "has_sms_option": (
             _has_text_visible(page, "Get code via SMS", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Get a code via number", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Send code via SMS", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Get code via number", timeout_ms=timeout_ms)
+            or _has_exact_text_visible(page, "SMS", timeout_ms=timeout_ms)
+            or _has_text_visible(page, "SMS", timeout_ms=timeout_ms)   # ← NEW broader fallback
         ),
         "has_continue": _has_exact_text_visible(
             page, "Continue", timeout_ms=timeout_ms),
@@ -710,14 +862,26 @@ def process_number(config, number, log, worker_id, pause_event, stop_events):
             if chromium_dir:
                 launch_kwargs["executable_path"] = chromium_dir
 
-            # ---- session mode ----
-            if config.get("session_mode", "fresh") == "continue":
+            # ---------- STEP 2: session mode + device emulation ----------
+            device_kwargs = _get_device_kwargs(p, config)
+
+            session_mode = config.get("session_mode", "fresh")
+            if session_mode == "continue":
+                user_dir = config.get("user_data_dir", "./user_data")
                 context = p.chromium.launch_persistent_context(
-                    user_data_dir=config.get("user_data_dir", "./user_data"),
-                    **launch_kwargs)
+                    user_data_dir=user_dir,
+                    **launch_kwargs,
+                    **device_kwargs)
+                browser = None
             else:
                 browser = p.chromium.launch(**launch_kwargs)
-                context = browser.new_context()
+                context = browser.new_context(**device_kwargs)
+
+            if config.get("browser_mode") == "mobile":
+                log(f"[W{worker_id}] {number} → mode=mobile "
+                    f"({config.get('mobile_device','Pixel 5')})")
+            else:
+                log(f"[W{worker_id}] {number} → mode=desktop")
 
             if not _checkpoint(pause_event, stop_events):
                 return False, "stopped"
@@ -746,22 +910,10 @@ def process_number(config, number, log, worker_id, pause_event, stop_events):
             if not _checkpoint(pause_event, stop_events):
                 return False, "stopped"
 
-            # ---- find input ----
+            # ---------- STEP 5: find input (robust) ----------
             sel = config.get("selectors", {})
-            id_sel = sel.get("target_id", "").strip()
-            inp_sel = sel.get("target_input", "").strip()
-
-            target = None
-            if id_sel:
-                loc = page.locator(id_sel)
-                if loc.count() > 0:
-                    target = loc.first
-                    log(f"[W{worker_id}] target by ID: {id_sel}")
-            if target is None and inp_sel:
-                loc = page.locator(inp_sel)
-                if loc.count() > 0:
-                    target = loc.first
-                    log(f"[W{worker_id}] target by fallback: {inp_sel}")
+            target = _find_input_robust(page, sel, timeout, log,
+                                        worker_id, number)
             if target is None:
                 return False, "input not found"
 
