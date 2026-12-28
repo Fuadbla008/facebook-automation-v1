@@ -43,7 +43,8 @@ def _check_no_account_error(page, timeout_ms: int = 2500):
     Returns (found: bool, message: str|None).
     """
     pattern = re.compile(
-        r"(No account found|We couldn't find your account)",
+        r"(No account found|We couldn't find your account"
+        r"|Your Meta Account doesn't have a Facebook profile)",
         re.IGNORECASE)
     deadline = time.time() + (timeout_ms / 1000.0)
 
@@ -608,7 +609,11 @@ def _detect_flow_flags(page, timeout_ms: int = 400) -> dict:
             _has_text_visible(page, "No account found", timeout_ms=timeout_ms)
             or _has_text_visible(page, "We couldn't find your account",
                                  timeout_ms=timeout_ms)
+            or _has_text_visible(
+                page, "Your Meta Account doesn't have a Facebook profile",
+                timeout_ms=timeout_ms)
         ),
+
         "has_meta_accounts": _has_text_visible(
             page, "These Meta Accounts match", timeout_ms=timeout_ms),
         "has_try_another_way": _has_text_visible(

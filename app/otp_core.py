@@ -386,6 +386,10 @@ class OTPBot:
                     if flags["has_no_account_error"]:
                         # Determine which variant for precise logging
                         if _has_text_visible(
+                                page, "Your Meta Account doesn't have a Facebook profile",
+                                timeout_ms=100):
+                            err_msg = "Meta Account has no Facebook profile"
+                        elif _has_text_visible(
                                 page, "We couldn't find your account",
                                 timeout_ms=100):
                             err_msg = "We couldn't find your account"
