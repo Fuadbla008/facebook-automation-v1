@@ -454,37 +454,16 @@ class OTPBot:
                             page.wait_for_timeout(400)
                         continue
 
-                    # ---- 4. SMS option ----
+                    # ---- 4. SMS option (radio list) ----
                     if flags["has_sms_option"]:
-                        # 4a. Both SMS + Continue visible → try Continue FIRST
-                        #     (SMS already selected → Continue is enabled)
-                        if flags["has_continue"] and can_act("continue"):
+                        # Phase 1: click SMS option FIRST (to select its radio)
+                        if not sms_clicked and can_act("sms"):
                             self.log(f"[OTP-W{wid}] {msisdn} → "
-                                     f"SMS+Continue visible, trying Continue first")
-                            ok = _click_button_robust(
-                                page, "Continue", timeout_ms=2500,
-                                log=self.log, worker_id=wid,
-                                number=msisdn, label="continue#2")
-                            if ok:
-                                continue2_clicked = True
-                                sms_clicked = True
-                                mark_act("continue")
-                                page = _settle_page(
-                                    page, context, timeout,
-                                    self.log, wid, msisdn)
-                                if delays.get("after_click"):
-                                    time.sleep(delays["after_click"] / 1000)
-                                continue
-
-                        # 4b. Continue didn't work (disabled/not selected) → click SMS
-                        if can_act("sms"):
-                            self.log(f"[OTP-W{wid}] {msisdn} → "
-                                     f"Clicking SMS option")
-                            ok = _click_sms_option(page, self.log, wid, msisdn,
-                                                   timeout_ms=4000)
+                                     f"Clicking SMS option to select")
+                            ok = _click_sms_option(
+                                page, self.log, wid, msisdn, timeout_ms=4000)
                             if ok:
                                 sms_clicked = True
-                                continue2_clicked = False
                                 mark_act("sms")
                                 page = _settle_page(
                                     page, context, timeout,
@@ -492,6 +471,44 @@ class OTPBot:
                                 if delays.get("after_click"):
                                     time.sleep(delays["after_click"] / 1000)
                                 continue
+
+                        # Phase 2: SMS selected → click Continue
+                        if sms_clicked and not continue2_clicked:
+                            if flags["has_continue"] and can_act("continue"):
+                                self.log(f"[OTP-W{wid}] {msisdn} → "
+                                         f"SMS selected, clicking Continue")
+                                ok = _click_button_robust(
+                                    page, "Continue", timeout_ms=4000,
+                                    log=self.log, worker_id=wid,
+                                    number=msisdn, label="continue#2")
+                                if ok:
+                                    continue2_clicked = True
+                                    mark_act("continue")
+                                    page = _settle_page(
+                                        page, context, timeout,
+                                        self.log, wid, msisdn)
+                                    if delays.get("after_click"):
+                                        time.sleep(delays["after_click"] / 1000)
+                                    continue
+
+                        # Phase 3: both clicked but page stuck → SMS radio
+                        # didn't toggle → retry SMS click
+                        if sms_clicked and continue2_clicked:
+                            if can_act("sms_retry"):
+                                self.log(f"[OTP-W{wid}] {msisdn} → "
+                                         f"Page not advanced, retrying SMS radio")
+                                if _click_sms_option(
+                                        page, self.log, wid, msisdn,
+                                        timeout_ms=3000):
+                                    mark_act("sms_retry")
+                                    # Reset continue flag → try again next iter
+                                    continue2_clicked = False
+                                    page = _settle_page(
+                                        page, context, timeout,
+                                        self.log, wid, msisdn)
+                                    if delays.get("after_click"):
+                                        time.sleep(delays["after_click"] / 1000)
+                                    continue
 
                         page.wait_for_timeout(400)
                         continue

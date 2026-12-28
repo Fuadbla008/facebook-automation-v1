@@ -206,69 +206,117 @@ def _get_device_kwargs(playwright_obj, config: dict) -> dict:
 # ============================================================
 def _click_sms_option(page, log, worker_id, number, timeout_ms=4000):
     """
-    Click SMS option. Tries long-form variants first (substring match),
-    then exact-match 'SMS' (avoids matching 'SMS sent' etc).
+    Click SMS option by finding the closest radio/label ancestor
+    and clicking THAT (not just the text node).
+    Handles mobile Facebook where options are radio-style cards.
     """
-    long_variants = [
+    variants = [
+        "Get code or link via SMS",     # ← NEW — most specific first
         "Get code via SMS",
         "Get a code via number",
         "Send code via SMS",
         "Get code via number",
         "Send code via number",
     ]
+
+    # JS: walk up DOM from text node, click closest radio/label ancestor
+    JS_CLICK_ANCESTOR = """(node) => {
+        let cur = node;
+        for (let i = 0; i < 10; i++) {
+            if (!cur) return null;
+            const role = cur.getAttribute && cur.getAttribute('role');
+            const tag = cur.tagName && cur.tagName.toLowerCase();
+            const type = cur.type && String(cur.type).toLowerCase();
+            if (role === 'radio' || role === 'button' || tag === 'label' || type === 'radio') {
+                cur.scrollIntoView({block: 'center'});
+                cur.click();
+                return tag + ':' + (role || type || 'label');
+            }
+            cur = cur.parentElement;
+        }
+        // fallback: click node itself
+        node.scrollIntoView({block: 'center'});
+        node.click();
+        return 'node';
+    }"""
+
     deadline = time.time() + (timeout_ms / 1000.0)
 
     while time.time() < deadline:
-        # ---- long-form variants (substring) ----
-        for text in long_variants:
+        for text in variants:
             pat = re.compile(re.escape(text), re.IGNORECASE)
             try:
                 loc = page.get_by_text(pat)
                 n = loc.count()
-                for i in range(min(n, 5)):
-                    el = loc.nth(i)
-                    if not el.is_visible():
-                        continue
-                    try:
-                        el.click(timeout=2000)
-                        log(f"[W{worker_id}] {number} → "
-                            f"SMS clicked via text='{text}'")
-                        return True
-                    except Exception:
-                        try:
-                            el.scroll_into_view_if_needed(timeout=1000)
-                            el.click(force=True, timeout=2000)
-                            log(f"[W{worker_id}] {number} → "
-                                f"SMS clicked (force) text='{text}'")
-                            return True
-                        except Exception:
-                            continue
             except Exception:
                 continue
 
-        # ---- exact "SMS" (mobile short form) ----
+            for i in range(min(n, 5)):
+                try:
+                    el = loc.nth(i)
+                    if not el.is_visible():
+                        continue
+
+                    # ---- Strategy A: JS ancestor click (radio/label) ----
+                    try:
+                        clicked_tag = el.evaluate(JS_CLICK_ANCESTOR)
+                        if clicked_tag:
+                            log(f"[W{worker_id}] {number} → "
+                                f"SMS radio clicked via JS ({clicked_tag}) "
+                                f"text='{text}'")
+                            return True
+                    except Exception as e:
+                        log(f"[W{worker_id}] {number} → JS click err: "
+                            f"{str(e)[:50]}")
+
+                    # ---- Strategy B: Playwright click on text ----
+                    try:
+                        el.click(timeout=1500)
+                        log(f"[W{worker_id}] {number} → "
+                            f"SMS clicked (text) '{text}'")
+                        return True
+                    except Exception:
+                        pass
+
+                    # ---- Strategy C: click parent ----
+                    try:
+                        parent = el.locator('xpath=..')
+                        if parent.is_visible():
+                            parent.click(timeout=1500)
+                            log(f"[W{worker_id}] {number} → "
+                                f"SMS clicked (parent) '{text}'")
+                            return True
+                    except Exception:
+                        pass
+                except Exception:
+                    continue
+
+        # ---- Exact "SMS" (short mobile form) ----
         try:
             pat_exact = re.compile(r"^SMS$", re.IGNORECASE)
             loc = page.get_by_text(pat_exact)
-            n = loc.count()
-            for i in range(min(n, 5)):
+            for i in range(min(loc.count(), 5)):
                 el = loc.nth(i)
                 if not el.is_visible():
                     continue
+
                 try:
-                    el.click(timeout=2000)
+                    clicked_tag = el.evaluate(JS_CLICK_ANCESTOR)
+                    if clicked_tag:
+                        log(f"[W{worker_id}] {number} → "
+                            f"SMS radio clicked via JS (exact 'SMS', "
+                            f"{clicked_tag})")
+                        return True
+                except Exception:
+                    pass
+
+                try:
+                    el.click(timeout=1500)
                     log(f"[W{worker_id}] {number} → "
                         f"SMS clicked (exact 'SMS')")
                     return True
                 except Exception:
-                    try:
-                        el.scroll_into_view_if_needed(timeout=1000)
-                        el.click(force=True, timeout=2000)
-                        log(f"[W{worker_id}] {number} → "
-                            f"SMS clicked (exact 'SMS', force)")
-                        return True
-                    except Exception:
-                        continue
+                    pass
         except Exception:
             pass
 
@@ -566,12 +614,14 @@ def _detect_flow_flags(page, timeout_ms: int = 400) -> dict:
         "has_try_another_way": _has_text_visible(
             page, "Try another way", timeout_ms=timeout_ms),
         "has_sms_option": (
-            _has_text_visible(page, "Get code via SMS", timeout_ms=timeout_ms)
+            _has_text_visible(page, "Get code or link via SMS",
+                              timeout_ms=timeout_ms)             # ← NEW
+            or _has_text_visible(page, "Get code via SMS", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Get a code via number", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Send code via SMS", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Get code via number", timeout_ms=timeout_ms)
             or _has_exact_text_visible(page, "SMS", timeout_ms=timeout_ms)
-            or _has_text_visible(page, "SMS", timeout_ms=timeout_ms)   # ← NEW broader fallback
+            or _has_text_visible(page, "SMS", timeout_ms=timeout_ms)
         ),
         "has_continue": _has_exact_text_visible(
             page, "Continue", timeout_ms=timeout_ms),

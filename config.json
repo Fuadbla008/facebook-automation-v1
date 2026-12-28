@@ -24,11 +24,11 @@
     "api_key": "sk_pLVKHIk",
     "base_url": "https://nexaotpservice.com/api/v1",
     "range_mode": "manual",
-    "manual_range": "937833XXX",
+    "manual_range": "374950XXX",
     "target_service": "Facebook",
     "console_refresh_sec": 15,
     "otp_poll_sec": 4,
-    "otp_timeout_sec": 20
+    "otp_timeout_sec": 300
   },
   "browser_mode": "mobile",
   "mobile_device": "Pixel 5"
