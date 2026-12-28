@@ -26,6 +26,12 @@ import re
 import time
 
 from playwright.sync_api import sync_playwright
+# ============================================================
+# CAPTCHA — download + OCR + solve
+# ============================================================
+import base64
+import io
+from PIL import Image, ImageOps, ImageFilter
 
 # ============================================================
 # NO-ACCOUNT-FOUND CHECK
@@ -88,6 +94,156 @@ def _check_no_account_error(page, timeout_ms: int = 2500):
             break
 
     return False, None
+
+def _download_captcha_via_fetch(page, img_locator, log, worker_id, number):
+    """
+    ব্রাউজারের ভেতর fetch() চালিয়ে CAPTCHA ইমেজের raw bytes আনে।
+    Browser-এর session cookie/Referer auto-attach হয়, তাই 403 হয় না।
+
+    Returns: bytes (image) or None
+    """
+    try:
+        b64 = img_locator.evaluate("""async (img) => {
+            const resp = await fetch(img.src, { credentials: 'include' });
+            const buf = await resp.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            return btoa(bin);
+        }""")
+        img_bytes = base64.b64decode(b64)
+        log(f"[W{worker_id}] {number} → CAPTCHA fetched ({len(img_bytes)}B)")
+        return img_bytes
+    except Exception as e:
+        log(f"[W{worker_id}] {number} → fetch err: {str(e)[:60]}")
+        return None
+
+
+def _download_captcha_via_screenshot(img_locator):
+    """Fallback — element-এর screenshot নেয় (fetch fail হলে)।"""
+    try:
+        return img_locator.screenshot()
+    except Exception:
+        return None
+
+
+def _ocr_captcha(img_bytes, log, worker_id, number):
+    """
+    দুই স্তরের OCR:
+      ১) ddddocr  — CAPTCHA-এর জন্য বিশেষ, ~75% সাকসেস
+      ২) Tesseract + preprocessing — fallback, ~30% সাকসেস
+
+    Returns: extracted text (str) or None
+    """
+    # ---------- স্তর ১: ddddocr ----------
+    try:
+        import ddddocr
+        ocr = ddddocr.DdddOcr(show_ad=False)
+        text = ocr.classification(img_bytes)
+        if text and len(text) >= 3:
+            log(f"[W{worker_id}] {number} → OCR [ddddocr]: '{text}'")
+            return text
+    except ImportError:
+        log(f"[W{worker_id}] {number} → ddddocr not installed, using Tesseract")
+    except Exception as e:
+        log(f"[W{worker_id}] {number} → ddddocr err: {str(e)[:50]}")
+
+    # ---------- স্তর ২: Tesseract ----------
+    try:
+        img = Image.open(io.BytesIO(img_bytes)).convert("L")
+        w, h = img.size
+        img = img.resize((w * 2, h * 2), Image.LANCZOS)
+        img = ImageOps.autocontrast(img)
+        img = img.filter(ImageFilter.SHARPEN)
+
+        candidates = []
+        for psm in (7, 8, 13):
+            try:
+                txt = pytesseract.image_to_string(
+                    img,
+                    config=(f"--psm {psm} "
+                            f"-c tessedit_char_whitelist="
+                            f"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                            f"abcdefghijklmnopqrstuvwxyz0123456789")
+                ).strip()
+                if txt:
+                    candidates.append(txt)
+            except Exception:
+                continue
+
+        if candidates:
+            best = max(candidates, key=len)
+            log(f"[W{worker_id}] {number} → OCR [tesseract]: '{best}'")
+            return best
+    except Exception as e:
+        log(f"[W{worker_id}] {number} → tesseract err: {str(e)[:50]}")
+
+    return None
+
+
+def _detect_and_solve_captcha(page, config, log, worker_id, number,
+                              max_retries=3):
+    """
+    CAPTCHA পেজ ডিটেক্ট → ইমেজ নামাও → OCR → ইনপুটে বসাও → Continue।
+
+    প্রতিটা retry-তে নতুন CAPTCHA লোড হয় (Facebook ভুল হলে নতুন দেয়)।
+
+    Returns: True (সফল) | False (ব্যর্থ, caller error mark করবে)
+    """
+    img = page.locator('img[src*="captcha"]').first
+    inp = page.locator('input[aria-label*="letters and numbers" i]').first
+
+    for attempt in range(1, max_retries + 1):
+        log(f"[W{worker_id}] {number} → CAPTCHA attempt {attempt}/{max_retries}")
+
+        # ---- ধাপ ১: ইমেজ নামাও ----
+        img_bytes = _download_captcha_via_fetch(page, img, log, worker_id, number)
+        if img_bytes is None:
+            img_bytes = _download_captcha_via_screenshot(img)
+        if not img_bytes:
+            log(f"[W{worker_id}] {number} → no CAPTCHA image")
+            return False
+
+        # ---- ধাপ ২: OCR ----
+        text = _ocr_captcha(img_bytes, log, worker_id, number)
+        if not text:
+            log(f"[W{worker_id}] {number} → OCR empty, refreshing CAPTCHA")
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=15000)
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            continue
+
+        # ---- ধাপ ৩: ইনপুটে বসাও ----
+        try:
+            inp.fill(text, timeout=5000)
+            log(f"[W{worker_id}] {number} → filled: '{text}'")
+        except Exception as e:
+            log(f"[W{worker_id}] {number} → fill err: {str(e)[:50]}")
+            return False
+
+        # ---- ধাপ ৪: Continue ক্লিক ----
+        ok = _click_button_robust(
+            page, "Continue", timeout_ms=5000,
+            log=log, worker_id=worker_id, number=number,
+            label="captcha-continue")
+        if not ok:
+            log(f"[W{worker_id}] {number} → continue click failed")
+            return False
+
+        # ---- ধাপ ৫: সফল হয়েছে? (CAPTCHA এখনো আছে?) ----
+        page.wait_for_timeout(1500)
+        still_captcha = page.locator('img[src*="captcha"]').count() > 0
+        if not still_captcha:
+            log(f"[W{worker_id}] {number} → CAPTCHA solved ✔")
+            return True
+
+        log(f"[W{worker_id}] {number} → still CAPTCHA (wrong OCR), retry")
+        # নতুন CAPTCHA লোড হতে পারে — পরের attempt নতুন OCR করবে
+
+    log(f"[W{worker_id}] {number} → CAPTCHA failed ({max_retries} tries)")
+    return False
 
 # ============================================================
 # ROBUST INPUT FINDER (desktop + mobile)
@@ -613,14 +769,23 @@ def _detect_flow_flags(page, timeout_ms: int = 400) -> dict:
                 page, "Your Meta Account doesn't have a Facebook profile",
                 timeout_ms=timeout_ms)
         ),
-
+        # ⭐ NEW: SMS not available → fatal, close tab
+        "has_sms_unavailable": (
+            _has_text_visible(page, "We can't send SMS right now",
+                              timeout_ms=timeout_ms)
+            or _has_text_visible(page, "We can't send SMS",
+                                 timeout_ms=timeout_ms)
+            or _has_text_visible(page, "Couldn't send SMS",
+                                 timeout_ms=timeout_ms)
+            or _has_text_visible(page, "Unable to send SMS",
+                                 timeout_ms=timeout_ms)
+        ),
         "has_meta_accounts": _has_text_visible(
             page, "These Meta Accounts match", timeout_ms=timeout_ms),
         "has_try_another_way": _has_text_visible(
             page, "Try another way", timeout_ms=timeout_ms),
         "has_sms_option": (
-            _has_text_visible(page, "Get code or link via SMS",
-                              timeout_ms=timeout_ms)             # ← NEW
+            _has_text_visible(page, "Get code or link via SMS", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Get code via SMS", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Get a code via number", timeout_ms=timeout_ms)
             or _has_text_visible(page, "Send code via SMS", timeout_ms=timeout_ms)
@@ -631,6 +796,10 @@ def _detect_flow_flags(page, timeout_ms: int = 400) -> dict:
         "has_continue": _has_exact_text_visible(
             page, "Continue", timeout_ms=timeout_ms),
         "has_otp_page": _has_otp_page(page, timeout_ms=timeout_ms),
+        "has_captcha": (
+            page.locator('img[src*="captcha"]').count() > 0
+            and page.locator('input[aria-label*="letters and numbers" i]').count() > 0
+        ),
     }
 
 # ============================================================

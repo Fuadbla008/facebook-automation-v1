@@ -20,7 +20,8 @@ from .process import (_click_text, _settle_page, _check_no_account_error,
                       _detect_flow_flags, _select_meta_account,
                       _handle_cookie_consent, _click_button_robust,
                       _click_sms_option, _has_otp_page,
-                      _get_device_kwargs, _find_input_robust)
+                      _get_device_kwargs, _find_input_robust,
+                      _detect_and_solve_captcha)      # ← NEW
 
 
 class OTPBot:
@@ -369,6 +370,32 @@ class OTPBot:
                         return
 
                     flags = _detect_flow_flags(page, timeout_ms=200)
+                    
+                    # ⭐⭐⭐ ---- 0. CAPTCHA challenge (highest priority) ----
+                    if flags.get("has_captcha"):
+                        if can_act("captcha"):
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"CAPTCHA detected, solving")
+                            solved = _detect_and_solve_captcha(
+                                page, cfg, self.log, wid, msisdn,
+                                max_retries=3)
+                            if solved:
+                                mark_act("captcha")
+                                page = _settle_page(
+                                    page, context, timeout,
+                                    self.log, wid, msisdn)
+                                # CAPTCHA শেষ → পরের iter-এ OTP page detect হবে
+                                continue
+                            else:
+                                self.db.otp_update_status(
+                                    api_id, "error",
+                                    error="CAPTCHA could not be solved")
+                                self.log(f"[OTP-W{wid}] {msisdn} → "
+                                         f"✘ CAPTCHA failed")
+                                return
+                        else:
+                            page.wait_for_timeout(400)
+                            continue
 
                     # ---- 1. TERMINAL: OTP page ----
                     if flags["has_otp_page"]:
@@ -398,6 +425,18 @@ class OTPBot:
                         self.db.otp_update_status(
                             api_id, "error", error=err_msg)
                         self.log(f"[OTP-W{wid}] {msisdn} → ⚠ {err_msg}")
+                        return
+                    
+                    # ---- 2.5 FATAL: SMS unavailable ----
+                    # "We can't send SMS right now" — no point retrying,
+                    # close tab + mark error immediately.
+                    if flags.get("has_sms_unavailable"):
+                        self.db.otp_update_status(
+                            api_id, "error",
+                            error="We can't send SMS right now")
+                        self.log(f"[OTP-W{wid}] {msisdn} → "
+                                 f"⚠ We can't send SMS right now "
+                                 f"— closing tab")
                         return
                     
                     # ---- 2.5 Try another way (mobile intermediate) ----
