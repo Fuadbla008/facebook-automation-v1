@@ -13,10 +13,13 @@ import threading
 import time
 
 from playwright.sync_api import sync_playwright
-from .process import _click_text, _settle_page, _check_no_account_error
 
 from .api_client import ScarFaceClient
-from .process import _click_text, _settle_page
+from .process import (_click_text, _settle_page, _check_no_account_error,
+                      _has_text_visible, _has_exact_text_visible,
+                      _detect_flow_flags, _select_meta_account,
+                      _handle_cookie_consent, _click_button_robust,
+                      _click_sms_option, _has_otp_page)
 
 
 class OTPBot:
@@ -263,6 +266,13 @@ class OTPBot:
                 self.log(f"[OTP-W{wid}] {msisdn} → navigated")
                 if delays.get("after_goto"):
                     time.sleep(delays["after_goto"] / 1000)
+                    
+                # ⭐ Cookie consent (non-blocking)
+                try:
+                    _handle_cookie_consent(page, self.log, wid, msisdn,
+                                           timeout_ms=3000)
+                except Exception as e:
+                    self.log(f"[OTP-W{wid}] cookie handler err: {e}")
 
                 if stop_ev.is_set():
                     return
@@ -302,38 +312,179 @@ class OTPBot:
                     return
 
                 # ============================================
-                # ⭐ NEW: "No account found" check
+                # STATE-MACHINE LOOP (flag-based)
+                # - Manual back nav resilient (cooldown re-detect)
+                # - Both SMS + Continue visible → try Continue first
+                # - Stall timer resets only on SUCCESSFUL action
                 # ============================================
-                has_err, err_txt = _check_no_account_error(page, timeout_ms=2500)
-                if has_err:
+                STALL_LIMIT = 20
+                COOLDOWN = 3
+                last_progress = time.time()
+                last_act: dict[str, float] = {}
+
+                def can_act(name: str) -> bool:
+                    t = last_act.get(name)
+                    return t is None or (time.time() - t > COOLDOWN)
+
+                def mark_act(name: str):
+                    last_act[name] = time.time()
+                    nonlocal last_progress
+                    last_progress = time.time()
+
+                reached_otp = False
+                sms_clicked = False
+                continue2_clicked = False
+
+                for iteration in range(120):
+                    if stop_ev.is_set():
+                        return
+
+                    # stall check
+                    if time.time() - last_progress > STALL_LIMIT:
+                        self.db.otp_update_status(
+                            api_id, "error",
+                            error=f"flow stuck {STALL_LIMIT}s")
+                        self.log(f"[OTP-W{wid}] {msisdn} → "
+                                 f"✘ STALLED {STALL_LIMIT}s")
+                        return
+
+                    # page closed check
+                    try:
+                        if page.is_closed():
+                            self.db.otp_update_status(
+                                api_id, "error",
+                                error="page closed externally")
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"page closed externally")
+                            return
+                    except Exception:
+                        return
+
+                    flags = _detect_flow_flags(page, timeout_ms=200)
+
+                    # ---- 1. TERMINAL: OTP page ----
+                    if flags["has_otp_page"]:
+                        reached_otp = True
+                        self.log(f"[OTP-W{wid}] {msisdn} → "
+                                 f"✓ OTP page reached")
+                        break
+
+                    # ---- 2. FATAL: No account ----
+                    if flags["has_no_account_error"]:
+                        self.db.otp_update_status(
+                            api_id, "error", error="No account found")
+                        self.log(f"[OTP-W{wid}] {msisdn} → "
+                                 f"⚠ No account found")
+                        return
+
+                    # ---- 3. Meta accounts ----
+                    if flags["has_meta_accounts"]:
+                        if can_act("meta"):
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"Meta accounts, selecting")
+                            _select_meta_account(page, self.log, wid, msisdn)
+                            mark_act("meta")
+                            page.wait_for_timeout(400)
+
+                        if flags["has_continue"] and can_act("meta_continue"):
+                            ok = _click_button_robust(
+                                page, "Continue", timeout_ms=4000,
+                                log=self.log, worker_id=wid,
+                                number=msisdn, label="continue-meta")
+                            if ok:
+                                mark_act("meta_continue")
+                                page = _settle_page(
+                                    page, context, timeout,
+                                    self.log, wid, msisdn)
+                                if delays.get("after_click"):
+                                    time.sleep(delays["after_click"] / 1000)
+                                # reset later phases (back nav)
+                                sms_clicked = False
+                                continue2_clicked = False
+                                last_act.pop("sms", None)
+                                last_act.pop("continue", None)
+                        else:
+                            page.wait_for_timeout(400)
+                        continue
+
+                    # ---- 4. SMS option ----
+                    if flags["has_sms_option"]:
+                        # 4a. Both SMS + Continue visible → try Continue FIRST
+                        #     (SMS already selected → Continue is enabled)
+                        if flags["has_continue"] and can_act("continue"):
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"SMS+Continue visible, trying Continue first")
+                            ok = _click_button_robust(
+                                page, "Continue", timeout_ms=2500,
+                                log=self.log, worker_id=wid,
+                                number=msisdn, label="continue#2")
+                            if ok:
+                                continue2_clicked = True
+                                sms_clicked = True
+                                mark_act("continue")
+                                page = _settle_page(
+                                    page, context, timeout,
+                                    self.log, wid, msisdn)
+                                if delays.get("after_click"):
+                                    time.sleep(delays["after_click"] / 1000)
+                                continue
+
+                        # 4b. Continue didn't work (disabled/not selected) → click SMS
+                        if can_act("sms"):
+                            self.log(f"[OTP-W{wid}] {msisdn} → "
+                                     f"Clicking SMS option")
+                            ok = _click_sms_option(page, self.log, wid, msisdn,
+                                                   timeout_ms=4000)
+                            if ok:
+                                sms_clicked = True
+                                continue2_clicked = False
+                                mark_act("sms")
+                                page = _settle_page(
+                                    page, context, timeout,
+                                    self.log, wid, msisdn)
+                                if delays.get("after_click"):
+                                    time.sleep(delays["after_click"] / 1000)
+                                continue
+
+                        page.wait_for_timeout(400)
+                        continue
+
+                    # ---- 5. Continue only (SMS text gone, post-SMS) ----
+                    if flags["has_continue"] and can_act("continue"):
+                        self.log(f"[OTP-W{wid}] {msisdn} → "
+                                 f"Continue visible (post-SMS)")
+                        ok = _click_button_robust(
+                            page, "Continue", timeout_ms=6000,
+                            log=self.log, worker_id=wid,
+                            number=msisdn, label="continue#2")
+                        if ok:
+                            continue2_clicked = True
+                            mark_act("continue")
+                            page = _settle_page(
+                                page, context, timeout,
+                                self.log, wid, msisdn)
+                            if delays.get("after_click"):
+                                time.sleep(delays["after_click"] / 1000)
+                            continue
+
+                    # ---- unknown — short wait ----
+                    try:
+                        page.wait_for_timeout(500)
+                    except Exception:
+                        return
+
+                # ============================================
+                # FINAL VALIDATION
+                # ============================================
+                if not reached_otp and not (sms_clicked or continue2_clicked):
                     self.db.otp_update_status(
-                        api_id, "error", error="No account found")
+                        api_id, "error",
+                        error="flow incomplete — SMS/Continue not reached")
                     self.log(f"[OTP-W{wid}] {msisdn} → "
-                             f"⚠ No account found — closing tab")
+                             f"✘ flow incomplete")
                     return
 
-                if not _click_text(page,
-                                   sel.get("sms_option_text", "Get code via SMS"),
-                                   timeout, self.log, wid, msisdn,
-                                   "sms-option", text_first=True):
-                    self.db.otp_update_status(api_id, "error",
-                                              error="sms-option failed")
-                    return
-
-                page = _settle_page(page, context, timeout, self.log, wid, msisdn)
-                if delays.get("after_click"):
-                    time.sleep(delays["after_click"] / 1000)
-                if stop_ev.is_set():
-                    return
-
-                if not _click_text(page,
-                                   sel.get("submit_button_text", "Continue"),
-                                   timeout, self.log, wid, msisdn, "continue#2"):
-                    self.db.otp_update_status(api_id, "error",
-                                              error="continue#2 failed")
-                    return
-
-                self.log(f"[OTP-W{wid}] {msisdn} → polling OTP...")
+                self.log(f"[OTP-W{wid}] {msisdn} → submitted, polling OTP...")
                 api_cfg = cfg.get("scarface_api", {})
                 poll_iv = int(api_cfg.get("otp_poll_sec", 4))
                 otp_to = int(api_cfg.get("otp_timeout_sec", 300))

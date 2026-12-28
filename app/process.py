@@ -87,6 +87,346 @@ def _check_no_account_error(page, timeout_ms: int = 2500):
     return False, None
 
 # ============================================================
+# SMS OPTION CLICK (multi-variant, visible-first)
+# ============================================================
+def _click_sms_option(page, log, worker_id, number, timeout_ms=4000):
+    """
+    Click the SMS option (radio/card). Tries multiple text variants.
+    Returns True if clicked.
+    """
+    variants = [
+        "Get code via SMS",
+        "Get a code via number",
+        "Send code via SMS",
+        "Get code via number",
+        "Send code via number",
+    ]
+    deadline = time.time() + (timeout_ms / 1000.0)
+
+    while time.time() < deadline:
+        for text in variants:
+            pat = re.compile(re.escape(text), re.IGNORECASE)
+            try:
+                loc = page.get_by_text(pat)
+                n = loc.count()
+                for i in range(min(n, 5)):
+                    el = loc.nth(i)
+                    try:
+                        if not el.is_visible():
+                            continue
+                        try:
+                            el.click(timeout=2000)
+                            log(f"[W{worker_id}] {number} → "
+                                f"SMS clicked via text='{text}'")
+                            return True
+                        except Exception:
+                            try:
+                                el.scroll_into_view_if_needed(timeout=1000)
+                                el.click(force=True, timeout=2000)
+                                log(f"[W{worker_id}] {number} → "
+                                    f"SMS clicked (force) text='{text}'")
+                                return True
+                            except Exception:
+                                continue
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        try:
+            page.wait_for_timeout(300)
+        except Exception:
+            break
+
+    log(f"[W{worker_id}] {number} → SMS option not clickable")
+    return False
+
+# ============================================================
+# COOKIE CONSENT
+# ============================================================
+def _handle_cookie_consent(page, log, worker_id, number, timeout_ms=3000):
+    """
+    Click "Allow all cookies" if the consent popup is visible.
+    Non-blocking: returns False silently if not found.
+    Should be called RIGHT AFTER page.goto() + after_goto delay,
+    BEFORE number paste.
+    """
+    pat = re.compile(r"Allow all cookies", re.IGNORECASE)
+    deadline = time.time() + (timeout_ms / 1000.0)
+
+    strategies = [
+        ("role=button",
+         lambda: page.get_by_role("button", name=pat)),
+        ("get_by_text",
+         lambda: page.get_by_text(pat)),
+        ("div:has-text",
+         lambda: page.locator('div:has-text("Allow all cookies")')),
+        ("div:has-text (alt case)",
+         lambda: page.locator('div:has-text("allow all cookies")')),
+    ]
+
+    while time.time() < deadline:
+        for desc, factory in strategies:
+            try:
+                loc = factory()
+                n = loc.count()
+                for i in range(min(n, 3)):
+                    try:
+                        el = loc.nth(i)
+                        if el.is_visible():
+                            el.click(timeout=2500)
+                            log(f"[W{worker_id}] {number} → "
+                                f"cookies accepted via {desc}")
+                            return True
+                    except Exception:
+                        # try force
+                        try:
+                            el.click(force=True, timeout=2000)
+                            log(f"[W{worker_id}] {number} → "
+                                f"cookies accepted (force) via {desc}")
+                            return True
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+        try:
+            page.wait_for_timeout(200)
+        except Exception:
+            break
+    return False
+
+
+# ============================================================
+# ROBUST BUTTON CLICK (for Continue after SMS)
+# ============================================================
+def _click_button_robust(page, text, timeout_ms, log, worker_id, number, label):
+    """
+    Robust click for dynamically-appearing buttons.
+    - Filters by is_visible() AND is_enabled()
+    - Reverse iteration (last visible = primary action)
+    - Scroll + force fallback per element
+    - CSS div[role=button] fallback
+    - ENTER key last resort
+    """
+    pat_exact = re.compile(f"^{re.escape(text)}$", re.IGNORECASE)
+    deadline = time.time() + (timeout_ms / 1000.0)
+
+    while time.time() < deadline:
+        # ---- strategy 1: role=button (reverse) ----
+        try:
+            loc = page.get_by_role("button", name=pat_exact)
+            n = loc.count()
+            for i in range(n - 1, -1, -1):
+                el = loc.nth(i)
+                if not el.is_visible():
+                    continue
+                try:
+                    if not el.is_enabled():
+                        continue
+                except Exception:
+                    pass
+                try:
+                    el.click(timeout=2000)
+                    log(f"[W{worker_id}] {number} → {label} ✔ "
+                        f"(role=button #{i}/{n})")
+                    return True
+                except Exception:
+                    try:
+                        el.scroll_into_view_if_needed(timeout=1000)
+                        el.click(force=True, timeout=2000)
+                        log(f"[W{worker_id}] {number} → {label} ✔ "
+                            f"(role=button force #{i}/{n})")
+                        return True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        # ---- strategy 2: text exact (reverse) ----
+        try:
+            loc = page.get_by_text(pat_exact)
+            n = loc.count()
+            for i in range(n - 1, -1, -1):
+                el = loc.nth(i)
+                if not el.is_visible():
+                    continue
+                try:
+                    el.click(timeout=2000)
+                    log(f"[W{worker_id}] {number} → {label} ✔ "
+                        f"(text #{i}/{n})")
+                    return True
+                except Exception:
+                    try:
+                        el.scroll_into_view_if_needed(timeout=1000)
+                        el.click(force=True, timeout=2000)
+                        log(f"[W{worker_id}] {number} → {label} ✔ "
+                            f"(text force #{i}/{n})")
+                        return True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        # ---- strategy 3: CSS div[role=button] ----
+        try:
+            loc = page.locator(f'div[role="button"]:has-text("{text}")')
+            n = loc.count()
+            for i in range(n - 1, -1, -1):
+                el = loc.nth(i)
+                if not el.is_visible():
+                    continue
+                try:
+                    el.click(timeout=2000)
+                    log(f"[W{worker_id}] {number} → {label} ✔ "
+                        f"(css #{i}/{n})")
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        try:
+            page.wait_for_timeout(400)
+        except Exception:
+            break
+
+    # ---- last resort: ENTER ----
+    try:
+        page.keyboard.press("Enter")
+        log(f"[W{worker_id}] {number} → {label} ✔ (ENTER)")
+        return True
+    except Exception:
+        pass
+
+    log(f"[W{worker_id}] {number} → {label} ✘ all strategies failed")
+    return False
+
+# ============================================================
+# TEXT VISIBILITY helpers
+# ============================================================
+def _has_text_visible(page, text, timeout_ms=2000):
+    """Partial text match, case-insensitive. Returns True if visible."""
+    pat = re.compile(re.escape(text), re.IGNORECASE)
+    deadline = time.time() + (timeout_ms / 1000.0)
+    while time.time() < deadline:
+        try:
+            loc = page.get_by_text(pat)
+            for i in range(min(loc.count(), 5)):
+                try:
+                    if loc.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(150)
+        except Exception:
+            break
+    return False
+
+
+def _has_exact_text_visible(page, text, timeout_ms=2000):
+    """Exact text match (avoids 'Continue' matching 'Continue without SMS')."""
+    pat = re.compile(f"^{re.escape(text)}$", re.IGNORECASE)
+    deadline = time.time() + (timeout_ms / 1000.0)
+    while time.time() < deadline:
+        try:
+            loc = page.get_by_text(pat)
+            for i in range(min(loc.count(), 5)):
+                try:
+                    if loc.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(150)
+        except Exception:
+            break
+    return False
+
+
+# ============================================================
+# META ACCOUNTS MATCH — select one + continue
+# ============================================================
+def _select_meta_account(page, log, worker_id, number):
+    """
+    Select any one selectable account from the Meta accounts list.
+    Tries radio-style elements first (Facebook typical), then fallback.
+    """
+    strategies = [
+        ("div[role=radio]",       lambda: page.locator('div[role="radio"]')),
+        ("div[aria-checked=false]", lambda: page.locator('div[aria-checked="false"]')),
+        ("input[type=radio]",     lambda: page.locator('input[type="radio"]')),
+        ("div[role=button]",      lambda: page.locator('div[role="button"]')),
+    ]
+    for desc, factory in strategies:
+        try:
+            loc = factory()
+            n = loc.count()
+            if n == 0:
+                continue
+            for i in range(min(n, 6)):
+                try:
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        el.click(timeout=3000)
+                        log(f"[W{worker_id}] {number} → "
+                            f"account selected via {desc}")
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    log(f"[W{worker_id}] {number} → could not select meta account")
+    return False
+
+
+# ============================================================
+# FLOW STATE DETECTOR
+# ============================================================
+_OTP_INDICATORS = [
+    "Enter the code",
+    "We sent a code",
+    "Enter confirmation code",
+    "Enter your verification code",
+    "Enter the 6-digit code",
+]
+
+
+def _has_otp_page(page, timeout_ms: int = 400) -> bool:
+    for ind in _OTP_INDICATORS:
+        if _has_text_visible(page, ind, timeout_ms=min(timeout_ms, 200)):
+            return True
+    return False
+
+
+# ============================================================
+# FLAG-BASED FLOW DETECTION (replaces old _detect_flow_state)
+# ============================================================
+def _detect_flow_flags(page, timeout_ms: int = 400) -> dict:
+    """
+    Returns dict of independent visibility flags — no priority ordering.
+    Allows caller to combine flags (e.g., both SMS + Continue visible).
+    """
+    return {
+        "has_no_account_error": _has_text_visible(
+            page, "No account found", timeout_ms=timeout_ms),
+        "has_meta_accounts": _has_text_visible(
+            page, "These Meta Accounts match", timeout_ms=timeout_ms),
+        "has_sms_option": (
+            _has_text_visible(page, "Get code via SMS", timeout_ms=timeout_ms)
+            or _has_text_visible(page, "Get a code via number", timeout_ms=timeout_ms)
+            or _has_text_visible(page, "Send code via SMS", timeout_ms=timeout_ms)
+            or _has_text_visible(page, "Get code via number", timeout_ms=timeout_ms)
+        ),
+        "has_continue": _has_exact_text_visible(
+            page, "Continue", timeout_ms=timeout_ms),
+        "has_otp_page": _has_otp_page(page, timeout_ms=timeout_ms),
+    }
+
+# ============================================================
 # STEP 0 — helpers
 # ============================================================
 def _checkpoint(pause_event, stop_events):
@@ -395,6 +735,14 @@ def process_number(config, number, log, worker_id, pause_event, stop_events):
             log(f"[W{worker_id}] {number} → navigated")
             if after_goto:
                 time.sleep(after_goto / 1000)
+                
+            # ⭐ Cookie consent (non-blocking)
+            try:
+                _handle_cookie_consent(page, log, worker_id, number,
+                                       timeout_ms=3000)
+            except Exception:
+                pass
+            
             if not _checkpoint(pause_event, stop_events):
                 return False, "stopped"
 
